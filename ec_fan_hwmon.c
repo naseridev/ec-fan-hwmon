@@ -1,9 +1,10 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 /*
- * Generic EC Fan Tachometer hwmon driver
+ * Generic ACPI EC Fan Tachometer hwmon Driver
  *
- * Reads fan RPM directly from ACPI Embedded Controller (EC) registers.
- * Supports built-in DMI quirks and custom module parameters for any laptop.
+ * Strictly read-only driver that reads laptop fan tachometer registers
+ * from the ACPI Embedded Controller (EC) via ec_read() and exposes them
+ * through the standard Linux hwmon interface.
  */
 
 #include <linux/acpi.h>
@@ -15,15 +16,19 @@
 
 #define DRIVER_NAME "ec_fan_hwmon"
 
-enum rpm_mode {
-	RPM_MODE_PERIOD = 0,	/* rpm = factor / raw */
-	RPM_MODE_LINEAR,	/* rpm = raw * factor */
+/* Supported RPM conversion formulas */
+enum rpm_mode
+{
+	RPM_MODE_PERIOD = 0, /* RPM = factor / raw */
+	RPM_MODE_LINEAR,	 /* RPM = raw * factor */
 };
 
-struct ec_fan_config {
+/* Per-laptop EC register layout and conversion configuration */
+struct ec_fan_config
+{
 	int fan1_reg;
 	int fan2_reg;
-	int reg_width;		/* 8 or 16 */
+	int reg_width;
 	bool big_endian;
 	enum rpm_mode mode;
 	unsigned int factor;
@@ -31,7 +36,7 @@ struct ec_fan_config {
 	const char *fan2_label;
 };
 
-/* Module parameters (override DMI if fan1_reg or fan2_reg is set) */
+/* Module parameters (override DMI auto-detection when fan1_reg or fan2_reg >= 0) */
 static int fan1_reg = -1;
 module_param(fan1_reg, int, 0444);
 MODULE_PARM_DESC(fan1_reg, "EC register address for Fan 1 (e.g. 0x66, -1 to disable)");
@@ -64,7 +69,7 @@ static char *fan2_label = "GPU Fan";
 module_param(fan2_label, charp, 0444);
 MODULE_PARM_DESC(fan2_label, "Label for Fan 2 (default: GPU Fan)");
 
-/* Built-in DMI profiles */
+/* Built-in laptop profiles */
 static const struct ec_fan_config cfg_asus_fx506lh = {
 	.fan1_reg = 0x66,
 	.fan2_reg = 0x68,
@@ -76,6 +81,18 @@ static const struct ec_fan_config cfg_asus_fx506lh = {
 	.fan2_label = "GPU Fan",
 };
 
+static const struct ec_fan_config cfg_lenovo_81y3 = {
+	.fan1_reg = 0x06, /* DSDT ERAX field FANS (8-bit linear, raw * 100) */
+	.fan2_reg = -1,
+	.reg_width = 8,
+	.big_endian = false,
+	.mode = RPM_MODE_LINEAR,
+	.factor = 100,
+	.fan1_label = "CPU Fan",
+	.fan2_label = "GPU Fan",
+};
+
+/* DMI match table for automatic laptop detection */
 static const struct dmi_system_id ec_fan_dmi_table[] = {
 	{
 		.ident = "ASUS TUF Gaming F15 FX506LH",
@@ -85,13 +102,22 @@ static const struct dmi_system_id ec_fan_dmi_table[] = {
 		},
 		.driver_data = (void *)&cfg_asus_fx506lh,
 	},
-	{ }
-};
+	{
+		.ident = "Lenovo IdeaPad L3 15IML05",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "LENOVO"),
+			DMI_MATCH(DMI_PRODUCT_NAME, "81Y3"),
+			DMI_MATCH(DMI_PRODUCT_VERSION, "IdeaPad L3 15IML05"),
+		},
+		.driver_data = (void *)&cfg_lenovo_81y3,
+	},
+	{}};
 MODULE_DEVICE_TABLE(dmi, ec_fan_dmi_table);
 
 static struct ec_fan_config active_cfg;
 static struct platform_device *ec_fan_pdev;
 
+/* Read raw tachometer register(s) from EC and convert to RPM */
 static int ec_fan_read_rpm(int reg, long *val)
 {
 	u8 b0, b1;
@@ -105,18 +131,21 @@ static int ec_fan_read_rpm(int reg, long *val)
 	if (ret)
 		return ret;
 
-	if (active_cfg.reg_width == 8) {
+	if (active_cfg.reg_width == 8)
+	{
 		raw = b0;
-	} else {
+	}
+	else
+	{
 		ret = ec_read(reg + 1, &b1);
 		if (ret)
 			return ret;
-		raw = active_cfg.big_endian ?
-			((u16)b0 << 8) | b1 :
-			((u16)b1 << 8) | b0;
+		raw = active_cfg.big_endian ? ((u16)b0 << 8) | b1 : ((u16)b1 << 8) | b0;
 	}
 
-	if (raw == 0 || (active_cfg.reg_width == 16 && raw == 0xffff)) {
+	/* Treat 0 (or 0xffff for 16-bit period counters) as fan stopped */
+	if (raw == 0 || (active_cfg.reg_width == 16 && raw == 0xffff))
+	{
 		*val = 0;
 		return 0;
 	}
@@ -129,8 +158,9 @@ static int ec_fan_read_rpm(int reg, long *val)
 	return 0;
 }
 
+/* hwmon callbacks */
 static umode_t ec_fan_is_visible(const void *data, enum hwmon_sensor_types type,
-				 u32 attr, int channel)
+								 u32 attr, int channel)
 {
 	if (type != hwmon_fan)
 		return 0;
@@ -147,7 +177,7 @@ static umode_t ec_fan_is_visible(const void *data, enum hwmon_sensor_types type,
 }
 
 static int ec_fan_read(struct device *dev, enum hwmon_sensor_types type,
-		       u32 attr, int channel, long *val)
+					   u32 attr, int channel, long *val)
 {
 	if (type != hwmon_fan || attr != hwmon_fan_input)
 		return -EOPNOTSUPP;
@@ -161,7 +191,7 @@ static int ec_fan_read(struct device *dev, enum hwmon_sensor_types type,
 }
 
 static int ec_fan_read_string(struct device *dev, enum hwmon_sensor_types type,
-			      u32 attr, int channel, const char **str)
+							  u32 attr, int channel, const char **str)
 {
 	if (type != hwmon_fan || attr != hwmon_fan_label)
 		return -EOPNOTSUPP;
@@ -170,12 +200,11 @@ static int ec_fan_read_string(struct device *dev, enum hwmon_sensor_types type,
 	return 0;
 }
 
-static const struct hwmon_channel_info * const ec_fan_info[] = {
+static const struct hwmon_channel_info *const ec_fan_info[] = {
 	HWMON_CHANNEL_INFO(fan,
-			   HWMON_F_INPUT | HWMON_F_LABEL,
-			   HWMON_F_INPUT | HWMON_F_LABEL),
-	NULL
-};
+					   HWMON_F_INPUT | HWMON_F_LABEL,
+					   HWMON_F_INPUT | HWMON_F_LABEL),
+	NULL};
 
 static const struct hwmon_ops ec_fan_hwmon_ops = {
 	.is_visible = ec_fan_is_visible,
@@ -188,13 +217,16 @@ static const struct hwmon_chip_info ec_fan_chip_info = {
 	.info = ec_fan_info,
 };
 
+/* Module initialization and cleanup */
 static int __init ec_fan_init(void)
 {
 	const struct dmi_system_id *dmi_id;
 	struct device *hwmon_dev;
 
-	if (fan1_reg >= 0 || fan2_reg >= 0) {
-		if (reg_width != 8 && reg_width != 16) {
+	if (fan1_reg >= 0 || fan2_reg >= 0)
+	{
+		if (reg_width != 8 && reg_width != 16)
+		{
 			pr_err(DRIVER_NAME ": reg_width must be 8 or 16\n");
 			return -EINVAL;
 		}
@@ -202,16 +234,18 @@ static int __init ec_fan_init(void)
 		active_cfg.fan2_reg = fan2_reg;
 		active_cfg.reg_width = reg_width;
 		active_cfg.big_endian = big_endian;
-		active_cfg.mode = (mode && !strcmp(mode, "linear")) ?
-				  RPM_MODE_LINEAR : RPM_MODE_PERIOD;
+		active_cfg.mode = (mode && !strcmp(mode, "linear")) ? RPM_MODE_LINEAR : RPM_MODE_PERIOD;
 		active_cfg.factor = factor;
 		active_cfg.fan1_label = fan1_label;
 		active_cfg.fan2_label = fan2_label;
 		pr_info(DRIVER_NAME ": using custom parameters (fan1=0x%x, fan2=0x%x)\n",
-			fan1_reg, fan2_reg);
-	} else {
+				fan1_reg, fan2_reg);
+	}
+	else
+	{
 		dmi_id = dmi_first_match(ec_fan_dmi_table);
-		if (!dmi_id) {
+		if (!dmi_id)
+		{
 			pr_info(DRIVER_NAME ": no matching DMI profile and no registers provided\n");
 			return -ENODEV;
 		}
@@ -224,9 +258,10 @@ static int __init ec_fan_init(void)
 		return PTR_ERR(ec_fan_pdev);
 
 	hwmon_dev = devm_hwmon_device_register_with_info(&ec_fan_pdev->dev,
-							 "ec_fan", NULL,
-							 &ec_fan_chip_info, NULL);
-	if (IS_ERR(hwmon_dev)) {
+													 "ec_fan", NULL,
+													 &ec_fan_chip_info, NULL);
+	if (IS_ERR(hwmon_dev))
+	{
 		platform_device_unregister(ec_fan_pdev);
 		return PTR_ERR(hwmon_dev);
 	}

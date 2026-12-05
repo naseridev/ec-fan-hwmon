@@ -11,6 +11,7 @@ This driver is strictly read-only. It only calls `ec_read()` and never writes to
 | Vendor | Model | Fan 1 (CPU) | Fan 2 (GPU) | Format | Formula |
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | ASUSTeK COMPUTER INC. | ASUS TUF Gaming F15 (FX506LH) | `0x66` | `0x68` | 16-bit LE | `2156220 / raw` |
+| LENOVO | IdeaPad L3 15IML05 (`81Y3`) | `0x06` | — | 8-bit | `raw * 100` |
 
 If you get it working on another laptop using custom parameters, feel free to open an issue or a pull request so it can be added to the DMI table.
 
